@@ -103,6 +103,13 @@ def _reload_pipeline() -> None:
 def _warmup_pipeline() -> None:
     try:
         _get_pipeline()
+        # 预热重排序模型（约1GB，启动后台加载，避免首次查询卡顿数十秒）
+        try:
+            from rag.reranker import get_reranker
+
+            get_reranker()
+        except Exception as exc:
+            print(f"[startup] reranker warmup skipped: {exc}", file=sys.stderr)
     except Exception as exc:
         print(f"[startup] pipeline warmup failed: {exc}", file=sys.stderr)
 
