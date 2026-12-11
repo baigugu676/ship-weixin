@@ -6,6 +6,7 @@ import sys
 import threading
 import time
 import json
+from collections import OrderedDict
 from pathlib import Path
 from typing import Optional, TYPE_CHECKING
 
@@ -72,6 +73,44 @@ _pipeline: Optional[RagPipeline] = None
 _warmup_lock = threading.Lock()
 _warmup_started = False
 _allowed_suffixes = {".txt", ".md", ".pdf"}
+
+# 答案缓存：同一问题在 TTL 内直接回放，省掉一次模型调用。
+_ANSWER_CACHE: "OrderedDict[str, tuple]" = OrderedDict()
+_ANSWER_CACHE_TTL = float(os.getenv("RAG_ANSWER_CACHE_TTL", "600") or 600)
+_ANSWER_CACHE_MAX = int(os.getenv("RAG_ANSWER_CACHE_MAX", "200") or 200)
+
+
+def _answer_cache_key(req) -> str:
+    return json.dumps(
+        [
+            (req.question or "").strip(),
+            req.session_id or "",
+            req.top_k,
+            bool(req.use_kg),
+            bool(req.use_llm),
+            req.llm_model or "",
+        ],
+        ensure_ascii=False,
+    )
+
+
+def _answer_cache_get(key: str):
+    entry = _ANSWER_CACHE.get(key)
+    if not entry:
+        return None
+    stored_at, data = entry
+    if time.time() - stored_at > _ANSWER_CACHE_TTL:
+        _ANSWER_CACHE.pop(key, None)
+        return None
+    _ANSWER_CACHE.move_to_end(key)
+    return data
+
+
+def _answer_cache_put(key: str, data: dict) -> None:
+    _ANSWER_CACHE[key] = (time.time(), data)
+    _ANSWER_CACHE.move_to_end(key)
+    while len(_ANSWER_CACHE) > _ANSWER_CACHE_MAX:
+        _ANSWER_CACHE.popitem(last=False)
 
 
 def _resolve_frontend_dist_dir() -> Optional[Path]:
@@ -148,7 +187,7 @@ def _sanitize_user_id(user_id: str) -> str:
 
 def _use_equipment_query(req: QueryRequest) -> bool:
     return req.query_mode == "equipment" or (
-        req.query_mode == "auto" and is_equipment_question(req.question)
+        req.query_mode == "auto" and False  # auto 走融合链路，不再短路到纯 SQL
     )
 
 
@@ -306,6 +345,32 @@ def query_rag_stream(payload: dict):
                 "stream": True,
             },
         )
+        cache_key = _answer_cache_key(req)
+        cached = _answer_cache_get(cache_key)
+        if cached:
+            cached_text = cached.get("answer") or ""
+            for offset in range(0, len(cached_text), 120):
+                yield _sse_json("token", {"text": cached_text[offset:offset + 120]})
+            cached_refs = cached.get("references") or []
+            if cached_refs:
+                yield _sse_json("references", {"citations": cached_refs})
+            if cached.get("kg"):
+                yield _sse_json("kg", {"triplets": cached["kg"]})
+            yield _sse_json(
+                "trace",
+                {"stage": "cache", "message": "命中答案缓存，已跳过模型调用", "elapsed_ms": 0},
+            )
+            yield _sse_json(
+                "done",
+                {
+                    "finish_reason": "stop",
+                    "elapsed_ms": int((time.perf_counter() - started) * 1000),
+                    "citation_count": len(cached_refs),
+                    "cached": True,
+                },
+            )
+            return
+        answer_parts: list = []
         try:
             if _use_equipment_query(req):
                 yield _sse_json("trace", {"stage": "sql_generate", "message": "正在将问题转换为设备数据库查询"})
@@ -378,6 +443,7 @@ def query_rag_stream(payload: dict):
                 if not token:
                     continue
                 chunk = str(token).replace("\r", "")
+                answer_parts.append(chunk)
                 yield _sse_json("token", {"text": chunk})
         except Exception as exc:
             yield _sse_json(
@@ -407,6 +473,10 @@ def query_rag_stream(payload: dict):
         kg_triplets = payload_ctx.get("kg_triplets") or []
         if kg_triplets:
             yield _sse_json("kg", {"triplets": kg_triplets})
+        _answer_cache_put(
+            cache_key,
+            {"answer": "".join(answer_parts), "references": references, "kg": kg_triplets},
+        )
         elapsed_ms = int((time.perf_counter() - started) * 1000)
         yield _sse_json(
             "done",
@@ -566,6 +636,10 @@ async def vision_describe(
     }
 
 
+_NO_STORE = {"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"}
+_IMMUTABLE = {"Cache-Control": "public, max-age=31536000, immutable"}
+
+
 @app.get("/", include_in_schema=False)
 def serve_frontend_root():
     if not _frontend_dist_dir:
@@ -573,7 +647,7 @@ def serve_frontend_root():
     index_file = _frontend_dist_dir / "index.html"
     if not index_file.is_file():
         raise HTTPException(status_code=404, detail="frontend index not found")
-    return FileResponse(index_file)
+    return FileResponse(index_file, headers=_NO_STORE)
 
 
 @app.get("/{full_path:path}", include_in_schema=False)
@@ -587,9 +661,9 @@ def serve_frontend_assets(full_path: str):
     if relative:
         candidate = (_frontend_dist_dir / relative).resolve()
         if _frontend_dist_dir.resolve() in candidate.parents and candidate.is_file():
-            return FileResponse(candidate)
+            return FileResponse(candidate, headers=_IMMUTABLE)
 
     index_file = _frontend_dist_dir / "index.html"
     if index_file.is_file():
-        return FileResponse(index_file)
+        return FileResponse(index_file, headers=_NO_STORE)
     raise HTTPException(status_code=404, detail="frontend index not found")

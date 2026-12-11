@@ -14,6 +14,9 @@ const FIELD_LABELS = {
   record_id: "记录编号", occurred_at: "发生时间", alarm_code: "报警代码", severity: "严重度",
   description: "说明", resolved_at: "解除时间", fault_code: "故障代码",
   performed_at: "检修时间", maintenance_type: "检修类型", technician: "检修人员", next_due_at: "下次检修时间",
+  component: "部件", model_aliases: "型号别名", year_from: "起始年份", year_to: "截止年份",
+  symptom: "典型问题", cause: "可能原因", action: "处置措施", spare_part: "需备件",
+  interval_hours: "建议检修间隔(h)", source: "资料出处", system_code: "系统代号", system_name: "系统名称",
 };
 
 export function DatabaseResult({ result, expanded = false }) {
