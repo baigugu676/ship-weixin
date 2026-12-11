@@ -16,19 +16,35 @@ from .indexer import build_or_load_chroma
 from .chunking import TextChunker
 from .bm25 import build_bm25
 from .retriever import hybrid_retrieve
+from .llm_rerank import rerank_passages
 from .parent_retriever import (
     build_parent_document_retriever,
     retrieve_parent_source_doc_ids,
     retrieve_parent_documents,
 )
 from .generator import generate_answer, stream_answer
+from .sql_branch import structured_lookup, merge_into_context
 from .kg_interface import query_knowledge_graph
 from .decomposer import DecompositionQueryRetriever, decompose_question
 from .query_rewrite import generate_query_variants
 from .model import build_chat_llm
+from .expand import SiblingExpander
 
 
 logger = logging.getLogger(__name__)
+
+
+def _has_fault_code(text: str) -> bool:
+    """问题里出现明确故障码时跳过查询改写：代码本身是精确匹配，扩写只会更慢。"""
+    try:
+        from equipment_query import codes_in
+    except Exception:
+        return False
+    try:
+        return bool(codes_in(str(text or "")))
+    except Exception:
+        return False
+
 
 
 class RagPipeline:
@@ -63,6 +79,7 @@ class RagPipeline:
             self.chunks, SETTINGS.index_dir, allow_build=not query_only
         )
         self.bm25 = build_bm25(self.chunks)
+        self.sibling_expander = SiblingExpander(self.chunks)
         self.parent_retriever = None
         if SETTINGS.use_parent_retriever:
             self.parent_retriever = build_parent_document_retriever(
@@ -423,7 +440,8 @@ class RagPipeline:
         use_reranker = SETTINGS.use_reranker and retrieval_optimization_enabled
         questions = [req.question]
         rewrite_questions: List[str] = []
-        if SETTINGS.query_rewrite_enabled:
+        skip_rewrite = _has_fault_code(req.question)
+        if SETTINGS.query_rewrite_enabled and not skip_rewrite:
             rewrite_questions = generate_query_variants(
                 req.question,
                 max_variants=max(0, SETTINGS.query_rewrite_max_variants),
@@ -459,8 +477,33 @@ class RagPipeline:
             "enable_retrieval_optimization": retrieval_optimization_enabled,
             "questions": deduped_questions,
             "rewrite_questions": rewrite_questions,
+            "rewrite_skipped": skip_rewrite,
             "timing": {"t0": time.perf_counter()},
         }
+
+    def _llm_rerank_context(self, payload: Dict, context):
+        """用聊天模型对候选段落重排；失败时原样返回。"""
+        req = payload["req"]
+        limit = max(2, int(getattr(SETTINGS, "llm_rerank_candidates", 20)))
+        candidates = list(context.passages)[:limit]
+        if len(candidates) < 2:
+            return context
+        reranked = rerank_passages(
+            payload["questions"][0],
+            candidates,
+            top_k=payload["top_k"],
+            clip=int(getattr(SETTINGS, "llm_rerank_clip", 360)),
+            provider=getattr(req, "llm_provider", None),
+            model_name=getattr(req, "llm_model", None),
+            base_url=getattr(req, "llm_api_base", None),
+            api_key=getattr(req, "llm_api_key", None),
+        )
+        if not reranked:
+            return context
+        rest = list(context.passages)[len(candidates):]
+        from .schema import RetrievedContext
+
+        return RetrievedContext(passages=reranked + rest)
 
     def _run_retrieve(self, payload: Dict) -> Dict:
         parent_source_doc_ids: List[str] = []
@@ -489,6 +532,16 @@ class RagPipeline:
             parent_route_mode=route_mode,
             parent_source_soft_boost=getattr(SETTINGS, "parent_source_soft_boost", 0.0),
         )
+        if getattr(SETTINGS, "use_llm_rerank", False):
+            context = self._llm_rerank_context(payload, context)
+        structured = structured_lookup(payload["questions"][0])
+        if structured:
+            context = merge_into_context(context, structured, self.bm25)
+            payload["structured"] = structured
+        if getattr(SETTINGS, "use_sibling_expand", True):
+            context = self.sibling_expander.expand(
+                context, cap=int(getattr(SETTINGS, "sibling_expand_cap", 1))
+            )
         payload["context"] = context
         payload["retrieved_chunks"] = list(context.passages)
         payload["parent_source_doc_ids"] = parent_source_doc_ids
@@ -645,6 +698,9 @@ class RagPipeline:
                     payload.get("parent_source_doc_ids") or []
                 ),
                 "llm": str(req.use_llm),
+                "structured": str(bool(payload.get("structured"))),
+                "sql": str((payload.get("structured") or {}).get("sql", ""))[:1200],
+                "sql_rows": str((payload.get("structured") or {}).get("row_count", 0)),
             },
         )
 

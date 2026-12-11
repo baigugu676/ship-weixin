@@ -51,7 +51,7 @@ export function useAccountSync({ baseURL, userId, setChats, setSettings, deleted
           if (pending) apply(await request('chats', { chats: pending.filter(chat => !deletedIds.current.has(chat.id)) }));
           if (revision === state.revision) { state.pending = null; state.patch = {}; persist(); }
         }
-        if (!state.disposed) setStatus(state.pending || Object.keys(state.patch).length ? '有待补传记录' : '已与小程序同步');
+        if (!state.disposed) setStatus(state.pending || Object.keys(state.patch).length ? '有待同步记录' : '已同步到云端');
       } catch (error) { if (!state.disposed) setStatus(error.message || '同步失败，联网后自动重试'); }
     };
     state.sync = () => {

@@ -25,7 +25,9 @@ def get_system_prompt_text() -> str:
         "\n"
         "硬性规则:\n"
         "1) 只使用输入证据推理，禁止编造，禁止使用外部信息补全关键结论。\n"
-        "2) 输出保持简洁、结构化、口语化，输出关键要点，省略输出用于推理的资料展示，面向现场执行。"
+        "2) 输出保持简洁、结构化、口语化，输出关键要点，省略输出用于推理的资料展示，面向现场执行。\n"
+        "3) 若资料中出现【结构化查询结果】，其中的数值、条数、日期、型号结论以它为准；"
+        "手册段落用于解释机理、步骤与注意事项，两者冲突时以结构化结果为准。"
         "\n"
     )
 
@@ -39,10 +41,20 @@ def _is_domain_related(question: str) -> bool:
     return bool(re.search(r"[A-Za-z]{2,}-\d+", text))
 
 
+D2Q_SENTINEL = "[可能的问题]"
+
+
+def strip_d2q(text: str) -> str:
+    """去掉 doc2query 追加的问句尾巴（只影响 prompt，不影响引用展示）。"""
+    value = str(text or "")
+    index = value.find(D2Q_SENTINEL)
+    return value if index < 0 else value[:index].rstrip()
+
+
 def build_context_text(passages: List[Passage]) -> str:
     ctx = []
-    for i, p in enumerate(passages[:5], start=1):
-        cleaned = p.text.replace("\n", " ")
+    for i, p in enumerate(passages[:10], start=1):
+        cleaned = strip_d2q(p.text).replace("\n", " ")
         ctx.append(f"[资料{i}] {cleaned}")
     return "\n".join(ctx) if ctx else "无"
 
@@ -68,25 +80,91 @@ def render_user_prompt_text(
     )
 
 
+def _entity_label(text: str) -> str:
+    head = str(text or "").split("›")[0].split("::")[0].strip()
+    return head.strip("《》").strip()
+
+
+def _compact_row(line: str) -> str:
+    """把「部件：X；型号：Y；…」压成主要信息，去掉年份等噪声列。"""
+    parts = [item.strip() for item in str(line or "").split("；") if item.strip()]
+    data = {}
+    for part in parts:
+        if "：" in part:
+            key, value = part.split("：", 1)
+            data[key.strip()] = value.strip()
+    keep = ("部件", "型号", "典型问题", "现象", "影响等级", "处置措施", "建议备件", "备件")
+    picked = [f"{key}：{data[key]}" for key in keep if data.get(key) and data[key] not in ("未记录", "无")]
+    if not picked:
+        return "；".join(parts[:4])
+    return "；".join(picked[:4])
+
+
+
+def _is_figure_noise(text: str) -> bool:
+    """图注类块（大量零件字母、P 编号）没什么可读性，兜底时直接跳过。"""
+    value = str(text or "")
+    if not value:
+        return True
+    latin = sum(1 for ch in value if ch.isascii() and ch.isalpha())
+    if latin / max(len(value), 1) > 0.30:
+        return True
+    if len(re.findall(r"P\d{6,}", value)) >= 2:
+        return True
+    cjk = sum(1 for ch in value if "\u4e00" <= ch <= "\u9fff")
+    return cjk / max(len(value), 1) < 0.45
+
+def _clean_snippet(text: str, limit: int = 260) -> str:
+    cleaned = strip_d2q(text)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned[:limit].rstrip("，,；;、") + ("…" if len(cleaned) > limit else "")
+
+
 def extractive_answer(
     question: str, passages: List[Passage], kg_triplets: List[Dict[str, str]]
 ) -> str:
-    """生成基于检索片段的抽取式回答。当LLM模型不可用的时候使用
-
-    Args:
-        question: 用户问题文本。
-        passages: 检索到的片段列表。
-        kg_triplets: 知识图谱三元组列表。
-
-    Returns:
-        str: 抽取式答案文本。
-    """
-    lines = ["基于检索到的资料，建议如下："]
-    for i, p in enumerate(passages[:3], start=1):
-        snippet = p.text.replace("\n", " ")[:220]
-        lines.append(f"{i}. {snippet}")
-    lines.append("请结合现场工况核验后执行。")
-    return "\n".join(lines)
+    """模型不可用时的兜底回答：按「型号库结果 / 手册依据」分段，去掉 SQL 与问句噪声。"""
+    structured = [p for p in passages if str(p.doc_id).startswith("sql::")]
+    docs = [p for p in passages if not str(p.doc_id).startswith("sql::")]
+    lines: List[str] = []
+    if structured:
+        body = str(structured[0].text or "").splitlines()
+        rows = [
+            line.strip()
+            for line in body
+            if line.strip()
+            and not line.startswith("SQL:")
+            and not line.startswith("SQL：")
+            and not line.startswith("【")
+            and "命中" not in line
+        ]
+        summary = next((line for line in rows if line.startswith("返回")), "")
+        lines.append("一、型号知识库查询结果" + (f"（{summary.replace('返回', '').strip()}）" if summary else ""))
+        for line in rows:
+            if line == summary:
+                continue
+            trimmed = re.sub(r"^\d+\.\s*", "", line)
+            lines.append(f"· {_compact_row(trimmed)}")
+        lines.append("")
+    if docs:
+        lines.append("二、手册依据")
+        seen = set()
+        for passage in docs[:6]:
+            source = _entity_label(str(passage.doc_id) or passage.source)
+            if source in seen:
+                continue
+            snippet = _clean_snippet(passage.text)
+            if not snippet or _is_figure_noise(snippet):
+                continue
+            seen.add(source)
+            lines.append(f"· 【{source}】{snippet}")
+            if len(seen) >= 3:
+                break
+        lines.append("")
+    if not lines:
+        return "没有检索到可用资料，换个说法再问一次试试。"
+    lines.append("> 模型服务暂不可用，以上为检索原文摘录，未经改写。")
+    return "\n".join(lines).strip()
 
 
 def _build_context(passages: List[Passage]) -> str:

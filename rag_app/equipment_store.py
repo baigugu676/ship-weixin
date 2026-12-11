@@ -77,14 +77,70 @@ CREATE INDEX IF NOT EXISTS idx_maintenance_equipment_time ON maintenance_records
 CREATE TABLE IF NOT EXISTS equipment_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
 
+# 按分系统组织的故障知识表：一个系统一张表，结构完全一致，便于 UNION 与统一导入。
+SYSTEM_TABLES = {
+    "sys_host": "主机系统",
+    "sys_electric": "电气系统",
+    "sys_hydraulic": "液压系统",
+    "sys_steering": "操舵系统",
+    "sys_pneumatic": "气动系统",
+    "sys_cooling": "冷却与泵组",
+    "sys_fuel": "燃油系统",
+    "sys_monitor": "监测报警系统",
+}
+
+# 型号知识库列：一行 = 某个型号部件的某类典型问题，不绑定任何具体船舶。
+SYSTEM_COLUMNS = (
+    "component", "model", "model_aliases", "year_from", "year_to",
+    "symptom", "fault_code", "severity", "cause", "action", "spare_part",
+    "interval_hours", "source", "notes", "updated_at",
+)
+
+_SYSTEM_TABLE_DDL = """
+CREATE TABLE IF NOT EXISTS {name} (
+    id INTEGER PRIMARY KEY,
+    component TEXT NOT NULL,
+    model TEXT NOT NULL DEFAULT '',
+    model_aliases TEXT NOT NULL DEFAULT '',
+    year_from INTEGER,
+    year_to INTEGER,
+    symptom TEXT NOT NULL,
+    fault_code TEXT NOT NULL DEFAULT '',
+    severity TEXT NOT NULL DEFAULT 'minor',
+    cause TEXT NOT NULL DEFAULT '',
+    action TEXT NOT NULL DEFAULT '',
+    spare_part TEXT NOT NULL DEFAULT '',
+    interval_hours INTEGER,
+    source TEXT NOT NULL DEFAULT '',
+    notes TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+);
+"""
+
+SYSTEM_DDL = "".join(_SYSTEM_TABLE_DDL.format(name=name) for name in SYSTEM_TABLES)
+SYSTEM_DDL += "".join(
+    f"CREATE INDEX IF NOT EXISTS idx_{name}_component ON {name}(component);\n" for name in SYSTEM_TABLES
+)
+SYSTEM_VIEW = "v_system_faults"
+SYSTEM_DDL += (
+    "-- 跨系统统一视图：统计/对比类问题只需查这一张表\n"
+    f"CREATE VIEW IF NOT EXISTS {SYSTEM_VIEW} AS\n"
+    + "\nUNION ALL\n".join(
+        f"SELECT '{name}' AS system_code, '{label}' AS system_name, * FROM {name}" for name, label in SYSTEM_TABLES.items()
+    )
+    + ";\n"
+)
+SCHEMA = SCHEMA + SYSTEM_DDL
+
 # CSV names are also the public ingestion dataset names. Model queries see only these tables.
 DATASETS = {
-    "equipment": ("code", "name", "category", "model", "manufacturer", "location", "commissioned_on", "notes"),
+    "equipment": ("code", "name", "category", "model", "manufacturer", "location", "commissioned_on", "notes", "system_code", "system_label"),
     "equipment_parameters": ("equipment_code", "name", "value", "unit", "updated_at"),
     "alarm_events": ("record_id", "equipment_code", "occurred_at", "alarm_code", "severity", "description", "resolved_at"),
     "fault_events": ("record_id", "equipment_code", "occurred_at", "fault_code", "description", "resolved_at"),
     "maintenance_records": ("record_id", "equipment_code", "performed_at", "maintenance_type", "description", "technician", "next_due_at"),
 }
+DATASETS.update({name: SYSTEM_COLUMNS for name in SYSTEM_TABLES})
 REQUIRED = {
     "equipment": {"code", "name"},
     "equipment_parameters": {"equipment_code", "name", "value"},
@@ -92,6 +148,8 @@ REQUIRED = {
     "fault_events": {"record_id", "equipment_code", "occurred_at"},
     "maintenance_records": {"record_id", "equipment_code", "performed_at"},
 }
+REQUIRED.update({name: {"component", "symptom"} for name in SYSTEM_TABLES})
+READABLE = set(DATASETS) | {SYSTEM_VIEW}
 FUNCTIONS = set("count sum total avg min max round abs coalesce ifnull nullif lower upper length trim ltrim rtrim replace substr substring instr like glob date datetime strftime julianday unixepoch current_date current_timestamp row_number rank dense_rank lag lead".split())
 
 
@@ -119,6 +177,16 @@ class EquipmentStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with closing(self._connect()) as db:
             db.executescript(SCHEMA)
+            self._migrate(db)
+
+    def _migrate(self, db: sqlite3.Connection) -> None:
+        """Additive migrations: older databases keep working without a rebuild."""
+        columns = {row[1] for row in db.execute("PRAGMA table_info(equipment)")}
+        if "system_code" not in columns:
+            db.execute("ALTER TABLE equipment ADD COLUMN system_code TEXT NOT NULL DEFAULT ''")
+        if "system_label" not in columns:
+            db.execute("ALTER TABLE equipment ADD COLUMN system_label TEXT NOT NULL DEFAULT ''")
+        db.commit()
 
     def _connect(self) -> sqlite3.Connection:
         db = sqlite3.connect(str(self.path), timeout=5)
@@ -159,7 +227,12 @@ class EquipmentStore:
     def schema(self) -> str:
         # Do not disclose account/chat schema, sample values or internal metadata to the model.
         with closing(self._connect()) as db:
-            return "\n".join(db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone()[0] + ";" for name in DATASETS)
+            tables = "\n".join(
+                db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone()[0] + ";"
+                for name in DATASETS
+            )
+            view = db.execute("SELECT sql FROM sqlite_master WHERE type='view' AND name=?", (SYSTEM_VIEW,)).fetchone()
+        return tables + ("\n" + view[0] + ";" if view else "")
 
     def template(self, dataset: str) -> str:
         stream = io.StringIO(newline="")
@@ -171,6 +244,8 @@ class EquipmentStore:
         with closing(self._connect()) as db:
             if dataset == "equipment":
                 rows = db.execute("SELECT * FROM equipment ORDER BY id DESC LIMIT ?", (max(1, min(limit, 200)),))
+            elif dataset in SYSTEM_TABLES:
+                rows = db.execute(f'SELECT * FROM "{dataset}" ORDER BY id DESC LIMIT ?', (max(1, min(limit, 200)),))
             else:
                 rows = db.execute(f'SELECT r.*, e.code AS equipment_code, e.name AS equipment_name FROM "{dataset}" r JOIN equipment e ON e.id=r.equipment_id ORDER BY r.id DESC LIMIT ?', (max(1, min(limit, 200)),))
             return [dict(row) for row in rows]
@@ -190,10 +265,26 @@ class EquipmentStore:
         missing = [key for key in REQUIRED[dataset] if not item.get(key)]
         if missing:
             raise ValueError("缺少必填字段：" + ", ".join(sorted(missing)))
-        for key in ("commissioned_on", "updated_at", "occurred_at", "resolved_at", "performed_at", "next_due_at"):
+        for key in ("commissioned_on", "last_occurred_at", "updated_at", "occurred_at", "resolved_at", "performed_at", "next_due_at"):
             if key in item:
                 item[key] = normalize_time(item[key], date_only=(key == "commissioned_on"))
-        if dataset != "equipment":
+        for key in ("year_from", "year_to", "interval_hours"):
+            if key in item:
+                if item[key] == "":
+                    item[key] = None
+                else:
+                    try:
+                        item[key] = int(item[key])
+                    except (TypeError, ValueError) as exc:
+                        raise ValueError(f"{key} 必须是整数") from exc
+        if dataset in SYSTEM_TABLES:
+            item["updated_at"] = item.get("updated_at") or ship_now().isoformat(sep=" ", timespec="seconds")
+            item["severity"] = (item.get("severity") or "minor").lower()
+            if item["severity"] not in {"info", "warning", "minor", "major", "critical"}:
+                raise ValueError("severity 仅支持 info、warning、minor、major、critical")
+            if item.get("year_from") is not None and item.get("year_to") is not None and item["year_to"] < item["year_from"]:
+                raise ValueError("year_to 不能早于 year_from")
+        if dataset not in SYSTEM_TABLES and dataset != "equipment":
             equipment = db.execute("SELECT id FROM equipment WHERE code=?", (item.pop("equipment_code"),)).fetchone()
             if equipment is None:
                 raise ValueError("设备编号不存在，请先导入设备表")
@@ -215,6 +306,13 @@ class EquipmentStore:
             if item.get("next_due_at") and item["next_due_at"] < item["performed_at"]:
                 raise ValueError("下次检修日期不能早于本次检修日期")
         names = list(item)
+        if dataset in SYSTEM_TABLES:
+            # 知识条目不设自然主键，重复导入视为新条目；去重靠导入前的业务判断。
+            db.execute(
+                f'INSERT INTO "{dataset}" ({", ".join(names)}) VALUES ({", ".join("?" for _ in names)})',
+                [item[key] for key in names],
+            )
+            return
         keys = {"equipment_id", "name"} if dataset == "equipment_parameters" else {"code"} if dataset == "equipment" else {"record_id"}
         updates = [key for key in names if key not in keys]
         assignments = ", ".join(f'"{key}"=excluded."{key}"' for key in updates)
@@ -264,7 +362,7 @@ class EquipmentStore:
         def authorize(action, arg1, arg2, database, source):
             if action == sqlite3.SQLITE_SELECT:
                 return sqlite3.SQLITE_OK
-            if action == sqlite3.SQLITE_READ and arg1 in DATASETS and (
+            if action == sqlite3.SQLITE_READ and arg1 in READABLE and (
                 database == "main" or (database is None and arg2 == "")
             ):
                 read_tables.add(arg1)
@@ -293,7 +391,10 @@ class EquipmentStore:
                 rows = cursor.fetchmany(max_rows + 1)
                 if any(isinstance(value, bytes) for row in rows for value in row):
                     raise ValueError("查询只支持文本和数值结果")
-                return {"columns": columns, "rows": [dict(zip(columns, row)) for row in rows[:max_rows]], "row_count": min(len(rows), max_rows), "truncated": len(rows) > max_rows, "queried_tables": sorted(read_tables)}
+                tables_read = sorted(read_tables)
+                if SYSTEM_VIEW in read_tables:
+                    tables_read = [SYSTEM_VIEW]
+                return {"columns": columns, "rows": [dict(zip(columns, row)) for row in rows[:max_rows]], "row_count": min(len(rows), max_rows), "truncated": len(rows) > max_rows, "queried_tables": tables_read}
             except (sqlite3.Error, sqlite3.Warning) as exc:
                 if denied:
                     raise ValueError("仅允许查询设备业务表，禁止写入、系统表及未授权函数") from exc

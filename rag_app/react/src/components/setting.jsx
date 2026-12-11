@@ -1299,7 +1299,7 @@ export default function Setting({
                     } catch (error) { triggerToast(error.message); }
                 }}
                 title="清空历史记录"
-                message="此操作不可逆。是否确认清空此账号的所有会话？网页和小程序会同步删除。"
+                message="此操作不可逆。是否确认清空此账号的所有会话？网页端与云端会同步删除。"
             />
 
             <Toast show={showToast} message={toastMessage} />

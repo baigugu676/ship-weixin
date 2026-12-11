@@ -1,12 +1,37 @@
 import { API_BASE_URL } from "../api";
 import { uniqueId } from "../chatSync";
 import { useAccountSync } from "../useAccountSync";
+import { ENABLE_MINIPROGRAM } from "../features";
 import QueryDetailsDialog from "./QueryDetailsDialog";
 import { useState, useRef, useEffect, useCallback } from "react";
 import * as echarts from "echarts";
 import Setting from "./setting";
 import WeatherFeature from "./WeatherPanel";
-import EquipmentPanel, { DatabaseResult, EquipmentDemoCard } from "./EquipmentPanel";
+import EquipmentPanel, { DatabaseResult } from "./EquipmentPanel";
+import DatabaseBrowser from "./DatabaseBrowser";
+
+// 折叠面板的展开状态存在组件外：Chat 里每次渲染都会重建这些子组件，
+// 只靠 useState 会在父组件重渲染（例如流式输出）时被重置回收起。
+const panelOpenState = new Map();
+const usePersistentOpen = (key, initial = false) => {
+  const [open, setOpenState] = useState(() =>
+    panelOpenState.has(key) ? panelOpenState.get(key) : initial
+  );
+  const currentRef = useRef(open);
+  currentRef.current = open;
+  const setOpen = useCallback(
+    (next) => {
+      const value = typeof next === "function" ? next(currentRef.current) : next;
+      currentRef.current = value;
+      // 同步落盘：即使组件随后被重建，下一次 mount 也能读到最新值
+      panelOpenState.set(key, value);
+      setOpenState(value);
+    },
+    [key]
+  );
+  return [open, setOpen];
+};
+
 
 // ===================== 模拟后端 API =====================
 const API_CONFIG = {
@@ -522,6 +547,7 @@ export default function Chat({ user }) {
   }, [userSettings.graphOn, userSettings.offlineOn]);
   const [isAnswering, setIsAnswering] = useState(false); // 新增：是否正在回答
   const [showEquipment, setShowEquipment] = useState(false);
+  const [showBrowse, setShowBrowse] = useState(false);
   const [showQueryDetails, setShowQueryDetails] = useState(false);
   const [queryMode, setQueryMode] = useState("auto");
   const [showSetting, setShowSetting] = useState(false); // 新增：设置页面开关
@@ -1431,7 +1457,7 @@ export default function Chat({ user }) {
   };
 
   const SearchProcessPanel = ({ msg }) => {
-    const [isOpen, setIsOpen] = useState(false);
+    const [isOpen, setIsOpen] = usePersistentOpen(`search-process:${msg.id}`);
     const hasCitations = Array.isArray(msg.citations) && msg.citations.length > 0;
     const hasKgTriplets = Array.isArray(msg.kgTriplets) && msg.kgTriplets.length > 0;
     const isOfflineAnswer = !!msg.isOffline || /离线模式|\[离线\]/.test(msg.searchProcess || "");
@@ -1509,7 +1535,7 @@ export default function Chat({ user }) {
   };
 
   const GraphPanel = ({ msg }) => {
-    const [open, setOpen] = useState(false);
+    const [open, setOpen] = usePersistentOpen(`graph:${msg.id}`);
     const chartRef = useRef(null);
     const chartInstanceRef = useRef(null);
     const triplets = Array.isArray(msg.kgTriplets) ? msg.kgTriplets : [];
@@ -1663,7 +1689,7 @@ export default function Chat({ user }) {
     const isOfflineAnswer = !!msg.isOffline || /离线模式|\[离线\]/.test(msg.searchProcess || "");
     const traceSteps = Array.isArray(msg.traceSteps) ? msg.traceSteps : [];
     const hasTraceSteps = traceSteps.length > 0;
-    const [traceOpen, setTraceOpen] = useState(!!msg.isStreaming);
+    const [traceOpen, setTraceOpen] = usePersistentOpen(`trace-steps:${msg.id}`, !!msg.isStreaming);
     const isGraphAnswer =
       !!msg.isGraphEnabled ||
       /知识图谱/.test(msg.searchProcess || "") ||
@@ -1837,6 +1863,7 @@ export default function Chat({ user }) {
         background: themeSurface.shellBg,
       }}
     >
+      {showBrowse && <DatabaseBrowser baseURL={API_CONFIG.baseURL} onClose={() => setShowBrowse(false)} />}
       {showEquipment && <EquipmentPanel baseURL={API_CONFIG.baseURL} userId={userId} userRole={userRole} onClose={() => setShowEquipment(false)} isAnswering={isAnswering} onQuestion={(question) => { setShowEquipment(false); handleSend(question, { queryMode: "equipment", useLlm: false }); }} />}
       {showQueryDetails && <QueryDetailsDialog chat={currentChat} isAnswering={isAnswering} onClose={() => setShowQueryDetails(false)} />}
       {/* ========== 左侧边栏 ========== */}
@@ -1856,7 +1883,9 @@ export default function Chat({ user }) {
             <i className="ph ph-plus-circle text-lg"></i>
             新建会话
           </button>
-          <button type="button" onClick={syncNow} className="w-full mt-3 text-xs text-teal-400" title="与微信小程序同步，点击重试" aria-live="polite">{syncStatus}</button>
+          {ENABLE_MINIPROGRAM && (
+            <button type="button" onClick={syncNow} className="w-full mt-3 text-xs text-teal-400" title="与云端同步，点击重试" aria-live="polite">{syncStatus}</button>
+          )}
         </div>
 
         <div className="flex-1 overflow-y-auto px-3 pb-3 flex flex-col custom-scrollbar">
@@ -1958,6 +1987,9 @@ export default function Chat({ user }) {
             <button type="button" onClick={() => setShowEquipment(true)} className="flex items-center gap-2 px-3 py-1.5 rounded-md border border-teal-400/25 text-teal-300 text-xs">
               <i className="ph ph-database text-sm"></i> 设备数据
             </button>
+            <button type="button" onClick={() => setShowBrowse(true)} className="flex items-center gap-2 px-3 py-1.5 rounded-md border border-white/10 hover:bg-white/5 text-gray-300 text-xs">
+              <i className="ph ph-table text-sm"></i> 数据总览
+            </button>
             <button
               onClick={handleExport}
               className="flex items-center gap-2 px-3 py-1.5 rounded-md border border-white/10 hover:bg-white/5 transition-colors text-xs text-gray-300"
@@ -1992,8 +2024,6 @@ export default function Chat({ user }) {
                 <br />
                 请告诉我您想了解的船舶设备问题
               </p>
-
-              <EquipmentDemoCard baseURL={API_CONFIG.baseURL} disabled={isAnswering} onQuestion={(question) => handleSend(question, { queryMode: "equipment", useLlm: false })} />
 
               <div className="quick-grid">
                 {QUICK_CARDS.map((card) => (
