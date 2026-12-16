@@ -1,5 +1,15 @@
 // utils/api.js
-const app = getApp();
+// 惰性获取 app：模块顶层调用 getApp() 时 App() 可能尚未注册完成（返回 undefined），
+// 会让 app.globalData 抛 "Cannot read property 'globalData' of undefined"。
+const appInstance = () => {
+  try {
+    const instance = getApp();
+    if (instance) return instance;
+  } catch (error) {
+    /* App 尚未注册，走下面的兜底对象 */
+  }
+  return { globalData: {} };
+};
 
 const DEFAULT_SETTINGS = {
   nickname: "Captain Park",
@@ -22,8 +32,18 @@ const DEFAULT_SETTINGS = {
   neo4jPassword: "",
 };
 
+// 后端地址解析顺序：app.globalData -> 本地存储('apiBaseURL') -> 默认部署地址
 function getBaseURL() {
-  return app.globalData.apiBaseURL;
+  const instance = appInstance();
+  const fromApp = instance.globalData && instance.globalData.apiBaseURL;
+  if (fromApp) return String(fromApp).replace(/\/+$/, '');
+  try {
+    const stored = wx.getStorageSync('apiBaseURL');
+    if (stored) return String(stored).replace(/\/+$/, '');
+  } catch (error) {
+    /* 忽略存储异常 */
+  }
+  return 'https://02cf5fad37564a6e95274bac3b261b2a--8000.ap-shanghai2.cloudstudio.club';
 }
 
 function normalizeSettings(settings = {}) {
@@ -385,7 +405,8 @@ function clearUserChats(userId, chatIds = []) {
 }
 function getEquipmentOverview(timeout = 30000) { return request({ url: '/equipment/overview', timeout }); }
 function getEquipmentSchema() { return request({ url: '/equipment/schema' }); }
-function getEquipmentRecords(dataset) { return request({ url: `/equipment/records/${dataset}?limit=100` }); }
+function getEquipmentStatus() { return request({ url: '/equipment/status' }); }
+function getEquipmentRecords(dataset, limit = 100) { return request({ url: `/equipment/records/${dataset}?limit=${limit}` }); }
 function getEquipmentTemplate(dataset) { return request({ url: `/equipment/templates/${dataset}`, dataType: 'text' }); }
 function adminHeader(userId, password) {
   const bytes = [];
@@ -414,7 +435,7 @@ function importEquipmentCSV(dataset, filePath, userId, password) {
 }
 
 module.exports = {
-  deleteUserChat, clearUserChats, getEquipmentOverview, getEquipmentSchema, getEquipmentRecords,
+  deleteUserChat, clearUserChats, getEquipmentOverview, getEquipmentSchema, getEquipmentStatus, getEquipmentRecords,
   getEquipmentTemplate, saveEquipmentRecord, importEquipmentCSV,
   DEFAULT_SETTINGS,
   normalizeSettings,

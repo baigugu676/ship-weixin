@@ -1,6 +1,16 @@
 // pages/weather/weather.js
 const api = require('../../utils/api.js');
-const app = getApp();
+// 惰性获取 app：模块顶层调用 getApp() 时 App() 可能尚未注册完成（返回 undefined），
+// 会让 app.globalData 抛 "Cannot read property 'globalData' of undefined"。
+const appInstance = () => {
+  try {
+    const instance = getApp();
+    if (instance) return instance;
+  } catch (error) {
+    /* App 尚未注册，走下面的兜底对象 */
+  }
+  return { globalData: {} };
+};
 
 const WEEKDAYS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
 
@@ -66,8 +76,8 @@ Page({
   },
 
   onShow() {
-    if (!app.globalData.userInfo) { wx.reLaunch({ url: '/pages/login/login' }); return; }
-    this.setData(app.appearance());
+    if (!appInstance().globalData.userInfo) { wx.reLaunch({ url: '/pages/login/login' }); return; }
+    this.setData(appInstance().appearance());
     this.refresh();
   },
 

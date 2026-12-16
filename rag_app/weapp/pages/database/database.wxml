@@ -1,0 +1,54 @@
+<view class="db-page {{appearance}}" style="font-size: {{fontSize}}px;">
+  <view class="db-heading">
+    <view>
+      <text class="page-title">数据总览</text>
+      <text class="subtitle">{{tables.length}} 张表 · 只读</text>
+    </view>
+    <view class="db-tabs">
+      <view class="db-tab {{tab === 'data' ? 'active' : ''}}" bindtap="switchTab" data-tab="data">表内容</view>
+      <view class="db-tab {{tab === 'schema' ? 'active' : ''}}" bindtap="switchTab" data-tab="schema">表结构</view>
+    </view>
+  </view>
+
+  <view class="error-box" wx:if="{{error}}" bindtap="loadMeta">{{error}}（点此重试）</view>
+
+  <scroll-view class="table-strip" scroll-x enable-flex>
+    <view class="table-chip {{item.key === current ? 'active' : ''}}" wx:for="{{tables}}" wx:key="key" bindtap="selectTable" data-key="{{item.key}}">
+      <text class="table-chip-title">{{item.title}}</text>
+      <text class="table-chip-meta">{{item.key}} · {{item.count}} 行</text>
+    </view>
+  </scroll-view>
+
+  <block wx:if="{{tab === 'data'}}">
+    <view class="db-toolbar">
+      <text class="section-title">{{currentTitle}}</text>
+      <text class="muted">共 {{filteredCount}} 行{{keyword ? '（已筛选，原 ' + totalCount + ' 行）' : ''}}</text>
+    </view>
+    <input class="field-input" value="{{keyword}}" placeholder="在本表内搜索…" bindinput="onKeyword" />
+    <view class="pager">
+      <view class="small-btn {{page === 0 ? 'disabled' : ''}}" bindtap="prevPage">上一页</view>
+      <text class="muted">{{page + 1}} / {{pageCount}}</text>
+      <view class="small-btn {{page + 1 >= pageCount ? 'disabled' : ''}}" bindtap="nextPage">下一页</view>
+    </view>
+    <text class="muted center" wx:if="{{loading}}">读取中…</text>
+    <text class="muted center" wx:if="{{!loading && !pageCards.length && !error}}">{{keyword ? '没有匹配的记录' : '此表暂无记录'}}</text>
+    <view class="record" wx:for="{{pageCards}}" wx:key="id">
+      <text class="device-name">{{item.title}}</text>
+      <view class="record-cell" wx:for="{{item.cells}}" wx:for-item="cell" wx:key="label">
+        <text class="muted">{{cell.label}}</text>
+        <text class="{{cell.empty ? 'cell-empty' : ''}}" selectable>{{cell.value}}</text>
+      </view>
+    </view>
+    <text class="muted center" wx:if="{{totalCount >= 200}}">仅读取最新 200 条，完整统计请在问答页用“设备数据库”模式查询。</text>
+  </block>
+
+  <view class="card" wx:else>
+    <view class="db-toolbar">
+      <text class="muted">全部表与视图的建表语句（只读，字段顺序与约束即实际结构）</text>
+      <view class="small-btn" bindtap="copySchema">复制</view>
+    </view>
+    <scroll-view scroll-x class="schema-scroll">
+      <text class="schema-text" selectable>{{schema || '暂无结构信息'}}</text>
+    </scroll-view>
+  </view>
+</view>

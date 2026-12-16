@@ -5,7 +5,8 @@
     "pages/weather/weather",
     "pages/history/history",
     "pages/settings/settings",
-    "pages/equipment/equipment"
+    "pages/equipment/equipment",
+    "pages/database/database"
   ],
   "window": {
     "backgroundTextStyle": "light",

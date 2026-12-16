@@ -1,6 +1,6 @@
 <view class="equipment-page {{appearance}}" style="font-size: {{fontSize}}px;">
-  <view class="page-heading"><text class="page-title">设备数据中心</text><view class="small-btn" bindtap="refresh">刷新</view></view>
-  <text class="subtitle">设备台账 · 参数 · 报警 · 故障 · 检修</text>
+  <view class="page-heading"><text class="page-title">设备数据中心</text><view class="actions"><view class="small-btn" bindtap="goToDatabase">数据总览</view><view class="small-btn" bindtap="refresh">刷新</view></view></view>
+  <text class="subtitle">设备台账 · 参数 · 报警 · 故障 · 检修{{datasets.length > 5 ? ' · 分系统型号故障库' : ''}}</text>
   <view class="error-box" wx:if="{{error}}">{{error}}</view>
   <view class="notice" wx:if="{{notice}}">{{notice}}</view>
   <view class="muted" wx:if="{{loading}}">正在加载设备数据…</view>

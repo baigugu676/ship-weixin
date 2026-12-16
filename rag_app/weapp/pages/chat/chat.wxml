@@ -1,20 +1,22 @@
 <!--pages/chat/chat.wxml-->
 <view class="chat-container {{appearance}}" style="font-size: {{fontSize}}px;">
   <!-- 自定义导航栏 -->
+  <!-- 右侧留给微信胶囊按钮，操作入口全部放在左侧菜单与下方工具栏 -->
   <view class="nav-bar" style="padding-top: {{statusBarHeight}}px;">
-    <view class="nav-content">
+    <view class="nav-content" style="height: {{navContentHeight}}px; padding-right: {{capsuleGap}}px;">
+      <view class="nav-menu-btn" bindtap="openHistoryDrawer"><text>☰</text></view>
       <view class="nav-title-wrap">
         <view class="status-dot"></view>
         <text class="nav-title">{{currentChat ? currentChat.title : '智能船舶问答'}}</text>
       </view>
-      <view class="nav-actions">
-        <view class="nav-btn" bindtap="goToEquipment"><text>设备</text></view>
-        <view class="nav-btn" wx:if="{{currentChatId}}" bindtap="exportCurrentChat"><text>导出</text></view>
-        <view class="nav-btn" bindtap="showNewChatConfirm" wx:if="{{currentChatId}}">
-          <text class="nav-btn-icon">+</text>
-        </view>
-      </view>
     </view>
+    <scroll-view class="chat-toolbar" scroll-x enable-flex>
+      <view class="toolbar-chip primary" bindtap="onNewChatTap"><text>＋ 新对话</text></view>
+      <view class="toolbar-chip" bindtap="openHistoryDrawer"><text>🕘 历史对话</text></view>
+      <view class="toolbar-chip" bindtap="goToEquipment"><text>🛠 设备查询</text></view>
+      <view class="toolbar-chip" bindtap="goToDatabase"><text>📊 数据总览</text></view>
+      <view class="toolbar-chip" wx:if="{{currentChatId}}" bindtap="exportCurrentChat"><text>⤓ 导出</text></view>
+    </scroll-view>
   </view>
 
   <!-- 欢迎界面 -->
@@ -80,6 +82,12 @@
             <view class="tag tag-kg" wx:if="{{item.isGraphEnabled || item.kgTriplets.length > 0}}">
               <text>🔍 知识图谱</text>
             </view>
+            <view class="tag tag-db" wx:if="{{item.hasStructured}}">
+              <text>🗄 型号库</text>
+            </view>
+            <view class="tag tag-cache" wx:if="{{item.isCached}}">
+              <text>⚡ 缓存命中</text>
+            </view>
           </view>
 
           <!-- 追踪步骤 -->
@@ -144,6 +152,7 @@
               <view class="citation-item" wx:for="{{item.citations}}" wx:for-item="cit" wx:key="index">
                 <view class="citation-header">
                   <text class="citation-index">资料{{index + 1}}</text>
+                  <text class="citation-badge" wx:if="{{cit.kind}}">{{cit.kind}}</text>
                   <text class="citation-score" wx:if="{{cit.score}}">相关度 {{cit.score}}%</text>
                 </view>
                 <text class="citation-source">来源：{{cit.source}}</text>
@@ -181,9 +190,19 @@
   <view class="input-section">
     <view class="sync-hint" wx:if="{{syncError}}" bindtap="retrySync">{{syncError}}</view>
     <button class="query-details-trigger" size="mini" bindtap="openQueryDetails">查询语句与结果</button>
-    <picker range="{{queryModes}}" value="{{queryModeIndex}}" bindchange="onQueryModeChange" disabled="{{isAnswering}}">
-      <view class="mode-picker">查询模式：{{queryModes[queryModeIndex]}} ▾</view>
-    </picker>
+    <view class="source-card">
+      <text class="source-label">回答来源</text>
+      <view class="source-options">
+        <view
+          class="source-option {{queryMode === item.value ? 'active' : ''}} {{isAnswering ? 'disabled' : ''}}"
+          wx:for="{{querySources}}"
+          wx:key="value"
+          data-mode="{{item.value}}"
+          bindtap="onSelectQuerySource"
+        >{{item.label}}</view>
+      </view>
+      <text class="source-hint">设备参数、检修日期和次数统计查询设备数据；故障排查检索手册。</text>
+    </view>
     <!-- 上传状态 -->
     <view class="upload-status" wx:if="{{uploadStatus}}">
       <text class="upload-status-text {{uploadStatus.type}}">{{uploadStatus.text}}</text>
@@ -327,6 +346,26 @@
           <text class="query-details-note" wx:if="{{record.result.truncated}}">结果已截断，请缩小查询范围。</text>
         </view>
       </scroll-view>
+    </view>
+  </view>
+
+  <!-- 历史对话抽屉 -->
+  <view class="drawer-mask" wx:if="{{showHistoryDrawer}}" bindtap="closeHistoryDrawer">
+    <view class="history-drawer" catchtap="preventBubble" style="padding-top: {{statusBarHeight}}px;">
+      <view class="drawer-header">
+        <text class="drawer-title">历史对话 · {{chats.length}}</text>
+        <view class="drawer-close" bindtap="closeHistoryDrawer"><text>✕</text></view>
+      </view>
+      <view class="drawer-new-btn" bindtap="onNewChatTap"><text>＋ 新建对话</text></view>
+      <input class="drawer-search" value="{{historySearch}}" placeholder="搜索标题或内容" placeholder-class="input-placeholder" bindinput="onHistorySearch" />
+      <scroll-view class="drawer-list" scroll-y>
+        <view class="drawer-empty" wx:if="{{!historyItems.length}}">{{historySearch ? '没有匹配的对话' : '暂无历史对话'}}</view>
+        <view class="drawer-item {{item.id === currentChatId ? 'active' : ''}}" wx:for="{{historyItems}}" wx:key="id" bindtap="openChatFromDrawer" data-id="{{item.id}}">
+          <text class="drawer-item-title">{{item.title}}</text>
+          <text class="drawer-item-meta">{{item.messageCount}} 条消息 · {{item.dateText}}</text>
+        </view>
+      </scroll-view>
+      <view class="drawer-footer" bindtap="goToHistoryPage"><text>管理全部记录（删除 / 清空 / 导出）›</text></view>
     </view>
   </view>
 

@@ -8,12 +8,30 @@ App({
     selectedChatId: null,
     pendingQuestion: null,
     syncStatus: { state: 'idle', error: '', lastSyncedAt: null },
-    apiBaseURL: 'http://127.0.0.1:8000', // 本地开发；真机或云端地址可在登录页配置
+    // 真机/体验版必须用云端地址：127.0.0.1 / 局域网地址在手机上必然 connection refused
+    apiBaseURL: 'https://02cf5fad37564a6e95274bac3b261b2a--8000.ap-shanghai2.cloudstudio.club',
   },
 
   onLaunch() {
-    const apiBaseURL = wx.getStorageSync('apiBaseURL');
-    if (apiBaseURL) this.globalData.apiBaseURL = apiBaseURL;
+    // 从存储恢复后端地址，但要防止旧的本地地址把真机带偏：
+    // 只有在开发者工具里才允许 localhost / 局域网地址，真机一律用云端默认值。
+    const stored = wx.getStorageSync('apiBaseURL');
+    if (stored) {
+      let isDevtools = false;
+      try {
+        isDevtools = String((wx.getSystemInfoSync() || {}).platform || '').toLowerCase() === 'devtools';
+      } catch (error) {
+        isDevtools = false;
+      }
+      const isLocalAddress = /^https?:\/\/(127\.0\.0\.1|localhost|0\.0\.0\.0|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(
+        String(stored),
+      );
+      if (isDevtools || !isLocalAddress) {
+        this.globalData.apiBaseURL = stored;
+      } else {
+        console.warn('[app] 已忽略本地后端地址（真机不可用）:', stored);
+      }
+    }
     // 尝试从本地存储恢复登录状态
     const userInfo = wx.getStorageSync('userInfo');
     const settings = wx.getStorageSync('settings');

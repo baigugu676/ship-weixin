@@ -1,6 +1,16 @@
 // pages/login/login.js
 const api = require('../../utils/api.js');
-const app = getApp();
+// 惰性获取 app：模块顶层调用 getApp() 时 App() 可能尚未注册完成（返回 undefined），
+// 会让 app.globalData 抛 "Cannot read property 'globalData' of undefined"。
+const appInstance = () => {
+  try {
+    const instance = getApp();
+    if (instance) return instance;
+  } catch (error) {
+    /* App 尚未注册，走下面的兜底对象 */
+  }
+  return { globalData: {} };
+};
 
 Page({
   data: {
@@ -14,9 +24,9 @@ Page({
   },
 
   onLoad() {
-    this.setData({ apiBaseURL: app.globalData.apiBaseURL });
+    this.setData({ apiBaseURL: appInstance().globalData.apiBaseURL });
     // 如果已登录，直接跳转到聊天页
-    if (app.globalData.userInfo) {
+    if (appInstance().globalData.userInfo) {
       wx.switchTab({ url: '/pages/chat/chat' });
     }
   },
@@ -25,8 +35,8 @@ Page({
   onServerInput(e) { this.setData({ apiBaseURL: e.detail.value }); },
   saveServerConfig() {
     try {
-      app.setAPIBaseURL(this.data.apiBaseURL);
-      this.setData({ apiBaseURL: app.globalData.apiBaseURL, error: '', showServerConfig: false });
+      appInstance().setAPIBaseURL(this.data.apiBaseURL);
+      this.setData({ apiBaseURL: appInstance().globalData.apiBaseURL, error: '', showServerConfig: false });
       wx.showToast({ title: '后端地址已保存', icon: 'success' });
     } catch (error) { this.setData({ error: error.message }); }
   },
@@ -57,7 +67,7 @@ Page({
       
       if (data.ok && data.user) {
         // 保存用户数据
-        app.restoreAccount({ ...data, settings: api.normalizeSettings(data.settings) });
+        appInstance().restoreAccount({ ...data, settings: api.normalizeSettings(data.settings) });
 
         wx.showToast({
           title: '登录成功',

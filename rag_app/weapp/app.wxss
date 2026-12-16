@@ -196,4 +196,4 @@ page {
 .light .user-name, .light .setting-name, .light .info-value, .light .history-title, .light .nav-title, .light .welcome-title, .light .page-title, .light .device-name, .light .section-title, .light .chat-input, .light .field-input { color: #0f172a; }
 .light .muted, .light .subtitle, .light .setting-desc, .light .demo-note, .light .trace-step { color: #475569; }
 .light .field-input, .light .picker, .light .setting-input { background: #ffffff; color: #0f172a; border-color: #cbd5e1; }
-.light .small-btn, .light .mode-picker, .light .demo-question, .light .demo-title { color: #0f766e; }
+.light .small-btn, .light .demo-question, .light .demo-title { color: #0f766e; }

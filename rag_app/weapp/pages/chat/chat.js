@@ -1,7 +1,17 @@
 // pages/chat/chat.js
 const api = require('../../utils/api.js');
 const markdown = require('../../utils/markdown.js');
-const app = getApp();
+// 惰性获取 app：模块顶层调用 getApp() 时 App() 可能尚未注册完成（返回 undefined），
+// 会让 app.globalData 抛 "Cannot read property 'globalData' of undefined"。
+const appInstance = () => {
+  try {
+    const instance = getApp();
+    if (instance) return instance;
+  } catch (error) {
+    /* App 尚未注册，走下面的兜底对象 */
+  }
+  return { globalData: {} };
+};
 const sync = require('../../utils/chat-sync.js');
 const exporter = require('../../utils/export.js');
 
@@ -12,17 +22,39 @@ const QUICK_CARDS = [
   { title: "维护周期建议", desc: "基于历史数据分析", icon: "🔧" },
 ];
 
+const QUERY_SOURCES = [
+  { value: 'auto', label: '自动选择' },
+  { value: 'equipment', label: '设备数据' },
+  { value: 'knowledge', label: '维修手册与知识图谱' },
+];
+
+function normalizeQueryMode(value) {
+  return QUERY_SOURCES.some(item => item.value === value) ? value : 'auto';
+}
+
+// 云端自动融合会把设备型号库查询结果、术语表命中作为检索段落一起返回
+function citationKind(cit) {
+  const docId = String(cit.doc_id || '');
+  if (docId.startsWith('sql::') || cit.source === '型号库') return '数据库';
+  if (docId.startsWith('term::') || cit.source === '术语回流') return '术语';
+  return '';
+}
+
 Page({
   data: {
     appearance: 'dark',
     fontSize: 16,
     queryMode: 'auto',
-    queryModes: ['自动识别', '设备数据库', '知识库'],
-    queryModeIndex: 0,
+    querySources: QUERY_SOURCES,
     demoQuestions: [],
     dataKind: '', dataNotice: '',
     syncError: '',
     statusBarHeight: 44,
+    navContentHeight: 44,
+    capsuleGap: 16,
+    showHistoryDrawer: false,
+    historySearch: '',
+    historyItems: [],
     userId: '',
     userSettings: {},
     userAvatarText: 'CP',
@@ -57,10 +89,27 @@ Page({
     this.streamingSessions = new Map();
     // 获取状态栏高度
     const systemInfo = wx.getSystemInfoSync();
-    this.setData({ statusBarHeight: systemInfo.statusBarHeight });
+    const navLayout = { statusBarHeight: systemInfo.statusBarHeight };
+    // 导航栏高度与右侧留白都按胶囊按钮实际位置计算，避免标题被胶囊盖住
+    try {
+      const capsule = wx.getMenuButtonBoundingClientRect();
+      if (capsule && capsule.height) {
+        navLayout.navContentHeight = capsule.height + (capsule.top - systemInfo.statusBarHeight) * 2;
+        navLayout.capsuleGap = systemInfo.windowWidth - capsule.left + 8;
+      }
+    } catch (error) {
+      /* 低版本基础库没有胶囊信息，沿用默认值 */
+    }
+    try {
+      const saved = wx.getStorageSync('queryMode');
+      if (saved) navLayout.queryMode = normalizeQueryMode(saved);
+    } catch (error) {
+      /* 读不到本地偏好时继续使用自动选择 */
+    }
+    this.setData(navLayout);
 
     // 检查登录状态
-    if (!app.globalData.userInfo) {
+    if (!appInstance().globalData.userInfo) {
       wx.redirectTo({ url: '/pages/login/login' });
       return;
     }
@@ -69,40 +118,39 @@ Page({
   },
 
   onShow() {
-    if (!app.globalData.userInfo) { wx.reLaunch({ url: '/pages/login/login' }); return; }
+    if (!appInstance().globalData.userInfo) { wx.reLaunch({ url: '/pages/login/login' }); return; }
     this.initUserData();
-    this.setData(app.appearance());
-    if (app.globalData.selectedChatId) {
-      const id = app.globalData.selectedChatId;
-      app.globalData.selectedChatId = null;
+    this.setData(appInstance().appearance());
+    if (appInstance().globalData.selectedChatId) {
+      const id = appInstance().globalData.selectedChatId;
+      appInstance().globalData.selectedChatId = null;
       this.setData({ currentChatId: id, currentChat: this.data.chats.find(c => c.id === id) || null });
     }
     this.syncFromServer();
     if (this.unsubscribeSync) this.unsubscribeSync();
-    this.unsubscribeSync = app.subscribeSync(() => this.applyCloudState());
+    this.unsubscribeSync = appInstance().subscribeSync(() => this.applyCloudState());
     api.getEquipmentOverview().then(data => this.setData({ demoQuestions: data.sample_questions || data.demo_questions || [], dataKind: data.data_kind, dataNotice: data.dataset?.notice || '' })).catch(() => {});
-    if (app.globalData.pendingQuestion && !this.data.isAnswering) {
-      const question = app.globalData.pendingQuestion;
-      app.globalData.pendingQuestion = null;
+    if (appInstance().globalData.pendingQuestion && !this.data.isAnswering) {
+      const question = appInstance().globalData.pendingQuestion;
+      appInstance().globalData.pendingQuestion = null;
       this.confirmNewChat();
-      this.setData({ queryMode: 'equipment', queryModeIndex: 1 });
-      this.handleSend(question, null, { useLlm: false });
+      this.handleSend(question, null, { queryMode: 'equipment', useLlm: false });
     }
   },
 
   onHide() {
-    this.setData({ showQueryDetails: false });
+    this.setData({ showQueryDetails: false, showHistoryDrawer: false });
     if (this.unsubscribeSync) this.unsubscribeSync();
-    if (app.globalData.userInfo) app.setChats(this.snapshotChats(this.data.chats));
+    if (appInstance().globalData.userInfo) appInstance().setChats(this.snapshotChats(this.data.chats));
   },
 
   async retrySync() { await this.saveChatsToServer(this.data.chats); await this.syncFromServer(); },
 
   applyCloudState() {
-    if (app.globalData.userInfo?.user_id !== this.data.userId) return;
-    if ((app.globalData.deletedChatIds || []).includes(this.data.currentChatId)) this.stopStreams();
+    if (appInstance().globalData.userInfo?.user_id !== this.data.userId) return;
+    if ((appInstance().globalData.deletedChatIds || []).includes(this.data.currentChatId)) this.stopStreams();
     this.initUserData();
-    this.setData({ ...app.appearance(), syncError: app.globalData.syncStatus.error || '' });
+    this.setData({ ...appInstance().appearance(), syncError: appInstance().globalData.syncStatus.error || '' });
   },
 
   async syncFromServer() {
@@ -110,28 +158,78 @@ Page({
     if (!userId || this.syncBusy) return;
     this.syncBusy = true;
     try {
-      await app.syncNow();
-      if (app.globalData.userInfo?.user_id !== userId) return;
-      const chats = this.mergeChats(this.data.chats, app.globalData.chats || []);
+      await appInstance().syncNow();
+      if (appInstance().globalData.userInfo?.user_id !== userId) return;
+      const chats = this.mergeChats(this.data.chats, appInstance().globalData.chats || []);
       const currentChat = chats.find(c => c.id === this.data.currentChatId) || null;
       if (!currentChat && this.data.currentChatId) this.stopStreams();
       this.setData({ chats, currentChat, currentChatId: currentChat ? currentChat.id : null, syncError: '' });
       this.initUserData();
-      app.setChats(this.snapshotChats(chats));
+      appInstance().setChats(this.snapshotChats(chats));
     } catch (err) { this.setData({ syncError: '同步失败，记录已保存在本机。点此重试' }); }
     finally { this.syncBusy = false; }
   },
 
   goToEquipment() { wx.navigateTo({ url: '/pages/equipment/equipment' }); },
-  onQueryModeChange(e) {
+  goToDatabase() { wx.navigateTo({ url: '/pages/database/database' }); },
+  goToHistoryPage() {
+    this.setData({ showHistoryDrawer: false });
+    wx.switchTab({ url: '/pages/history/history' });
+  },
+
+  onNewChatTap() {
+    this.setData({ showHistoryDrawer: false });
+    if (!this.data.currentChatId) {
+      wx.showToast({ title: '已是新对话，直接输入问题即可', icon: 'none' });
+      return;
+    }
+    this.showNewChatConfirm();
+  },
+
+  openHistoryDrawer() {
+    if (typeof wx.hideKeyboard === 'function') wx.hideKeyboard();
+    this.setData({ showHistoryDrawer: true });
+    this.buildHistoryItems();
+  },
+  closeHistoryDrawer() { this.setData({ showHistoryDrawer: false }); },
+  onHistorySearch(e) {
+    this.setData({ historySearch: e.detail.value });
+    this.buildHistoryItems();
+  },
+  buildHistoryItems() {
+    const term = String(this.data.historySearch || '').toLowerCase().trim();
+    const historyItems = (this.data.chats || [])
+      .filter(chat => !term
+        || String(chat.title || '').toLowerCase().includes(term)
+        || (chat.messages || []).some(m => String(m.content || '').toLowerCase().includes(term)))
+      .map(chat => ({
+        id: chat.id,
+        title: chat.title || '未命名对话',
+        messageCount: (chat.messages || []).length,
+        dateText: chat.createdAt ? String(chat.createdAt).slice(0, 10) : '',
+      }));
+    this.setData({ historyItems });
+  },
+  openChatFromDrawer(e) {
+    const id = e.currentTarget.dataset.id;
+    const chat = this.data.chats.find(c => c.id === id);
+    if (!chat) {
+      wx.showToast({ title: '该对话已不存在', icon: 'none' });
+      this.buildHistoryItems();
+      return;
+    }
+    this.setData({ currentChatId: id, currentChat: chat, showHistoryDrawer: false }, () => this.scrollToBottom());
+    if (this.data.showQueryDetails) this.refreshQueryDetails();
+  },
+  onSelectQuerySource(e) {
     if (this.data.isAnswering) return;
-    const index = Number(e.detail.value);
-    this.setData({ queryModeIndex: index, queryMode: ['auto', 'equipment', 'knowledge'][index] });
+    const queryMode = normalizeQueryMode(e.currentTarget.dataset.mode);
+    this.setData({ queryMode });
+    try { wx.setStorageSync('queryMode', queryMode); } catch (error) { /* 偏好写失败不影响本次提问 */ }
   },
   onDemoQuestion(e) {
     if (this.data.isAnswering) return;
-    this.setData({ queryMode: 'equipment', queryModeIndex: 1 });
-    this.handleSend(e.currentTarget.dataset.question, null, { useLlm: false });
+    this.handleSend(e.currentTarget.dataset.question, null, { queryMode: 'equipment', useLlm: false });
   },
   exportCurrentChat() {
     if (this.data.currentChat) exporter.exportChats([this.data.currentChat]).catch(() => wx.showToast({ title: '导出失败', icon: 'none' }));
@@ -183,7 +281,7 @@ Page({
   },
 
   initUserData() {
-    const userInfo = app.globalData.userInfo;
+    const userInfo = appInstance().globalData.userInfo;
     if (this.data.userId && this.data.userId !== userInfo.user_id) {
       for (const session of this.streamingSessions.values()) {
         if (session.requestTask) session.requestTask.abort();
@@ -194,13 +292,13 @@ Page({
         activeStreamingPaused: false, activeStreamingMsgId: null, pendingImage: null,
         visionDesc: '', visionHint: '', visionError: '', recentUploads: [], syncError: '' });
     }
-    const settings = api.normalizeSettings(app.globalData.settings);
+    const settings = api.normalizeSettings(appInstance().globalData.settings);
 
     // 关键：合并而不是覆盖。
     // onShow 每次切回本页都会走到这里，若直接拿 globalData.chats 覆盖，
     // 会把"本轮对话还没保存的会话"从列表里抹掉；之后 handleSend 按 chatId
     // 找不到会话，新消息和流式回答就全部追加到虚空（表现为没有回答 + 输入框永久锁死）。
-    const chats = this.mergeChats(this.data.chats, app.globalData.chats || []);
+    const chats = this.mergeChats(this.data.chats, appInstance().globalData.chats || []);
 
     let currentChat = this.data.currentChat;
     let currentChatId = this.data.currentChatId;
@@ -208,7 +306,7 @@ Page({
       const found = chats.find(c => c.id === currentChatId);
       if (found) {
         currentChat = found;
-      } else if (currentChat && currentChat.id === currentChatId && !(app.globalData.deletedChatIds || []).includes(currentChatId)) {
+      } else if (currentChat && currentChat.id === currentChatId && !(appInstance().globalData.deletedChatIds || []).includes(currentChatId)) {
         // 会话只在内存里（还没落库），就地登记回来
         chats.unshift(currentChat);
       } else {
@@ -232,11 +330,12 @@ Page({
       offlineMode: settings.offlineOn ?? false,
     });
     if (this.data.showQueryDetails) this.refreshQueryDetails();
+    if (this.data.showHistoryDrawer) this.buildHistoryItems();
   },
 
   // 按 id 合并会话列表：本地优先（可能正在流式输出），远端只补本地没有的
   mergeChats(localChats, remoteChats) {
-    return sync.mergeChats(localChats, remoteChats, app.globalData.deletedChatIds || []).map(markdown.decorateChat);
+    return sync.mergeChats(localChats, remoteChats, appInstance().globalData.deletedChatIds || []).map(markdown.decorateChat);
   },
 
   // 给消息补上渲染字段：content 保留原始 Markdown（存档用），
@@ -322,19 +421,22 @@ Page({
     const userMsg = { id: sync.uniqueId('user'), role: 'user', content: text };
     if (imagePath) userMsg.image = imagePath;
     const msgId = sync.uniqueId('ai');
+    const queryMode = normalizeQueryMode(options.queryMode || this.data.queryMode);
     const aiMsg = {
       id: msgId,
       role: 'ai',
       content: '',
       fullText: '',
-      searchProcess: `正在检索，模式: ${this.data.graphEnabled ? '知识图谱' : '常规检索'}${this.data.offlineMode ? ' [离线]' : ' [在线]'}`,
+      searchProcess: queryMode === 'equipment'
+        ? '正在查询设备数据库'
+        : `正在检索，模式: ${this.data.graphEnabled ? '知识图谱' : '常规检索'}${this.data.offlineMode ? ' [离线]' : ' [在线]'}`,
       traceSteps: [{ stage: 'queued', text: `请求已提交（${this.data.offlineMode ? '离线' : '在线'}模式）` }],
       citations: [],
       kgTriplets: [],
       isStreaming: true,
       isPaused: false,
       isOffline: options.useLlm === false || this.data.offlineMode,
-      isGraphEnabled: this.data.graphEnabled,
+      isGraphEnabled: queryMode === 'equipment' ? false : this.data.graphEnabled,
       traceOpen: true,
       citationsOpen: false,
       kgOpen: false,
@@ -367,7 +469,7 @@ Page({
       this.scrollToBottom();
     });
 
-    app.setChats(this.snapshotChats(chats));
+    appInstance().setChats(this.snapshotChats(chats));
     this.startStreaming(chatId, msgId, text, sessionUserId, options);
   },
 
@@ -414,7 +516,7 @@ Page({
         use_kg: this.data.graphEnabled,
         use_llm: options.useLlm ?? !this.data.offlineMode,
         ...(!(options.useLlm ?? !this.data.offlineMode) ? { enable_decompose: false } : {}),
-        query_mode: this.data.queryMode,
+        query_mode: normalizeQueryMode(options.queryMode || this.data.queryMode),
         use_history: true,
         enable_retrieval_optimization: true,
         neo4j_uri: String(settings?.neo4jUri || '').trim(),
@@ -481,9 +583,11 @@ Page({
         name: cit.source || cit.doc_id || 'unknown',
         source: cit.source || '未知来源',
         docId: cit.doc_id || '',
+        kind: citationKind(cit),
         score: typeof cit.score === 'number' ? Math.round(cit.score * 100) : null,
         text: String(cit.text || '').trim(),
       }));
+      msg.hasStructured = msg.citations.some(cit => cit.kind === '数据库');
       msg.searchProcess = `检索完成，共 ${msg.citations.length} 篇参考文档`;
     } else if (event === 'kg') {
       msg.kgTriplets = data.triplets || [];
@@ -491,7 +595,10 @@ Page({
       streamSession.pendingText += `\n\n连接失败：${data.message || 'unknown'}`;
       streamSession.streamDone = true;
     } else if (event === 'done') {
-      const doneText = `回答完成（总耗时 ${data.elapsed_ms ?? '-'}ms）`;
+      if (data.cached) msg.isCached = true;
+      const doneText = data.cached
+        ? `命中答案缓存，直接返回（总耗时 ${data.elapsed_ms ?? '-'}ms）`
+        : `回答完成（总耗时 ${data.elapsed_ms ?? '-'}ms）`;
       msg.traceSteps = [...msg.traceSteps, { stage: 'done', text: doneText }];
       msg.searchProcess = doneText;
       streamSession.streamDone = true;
@@ -874,28 +981,28 @@ Page({
 
   // 保存聊天记录：先落本地（历史页立刻可见，不再被网络往返卡住），再同步服务端
   async saveChatsToServer(chats) {
-    if (!this.data.userId || app.globalData.userInfo?.user_id !== this.data.userId) return;
+    if (!this.data.userId || appInstance().globalData.userInfo?.user_id !== this.data.userId) return;
     const snapshot = this.snapshotChats(chats);
 
     // 本地缓存一定要更新：原来只在服务端保存成功后才 setChats，
     // 一旦这个 PUT 失败（断网/超时/后端 500），历史页就永远是空的。
-    app.setChats(snapshot);
+    appInstance().setChats(snapshot);
 
     if (!this.data.userSettings.autoSave) return;
 
     // user_id 缺失时绝不能发请求：encodeURIComponent(undefined) === "undefined"，
     // 记录会被写到 /users/undefined/chats 这个"幽灵账号"下，当前账号自然查不到。
-    const userId = this.data.userId || app.globalData.userInfo?.user_id || '';
+    const userId = this.data.userId || appInstance().globalData.userInfo?.user_id || '';
     if (!userId) {
       console.warn('未登录或 user_id 缺失，跳过服务端保存');
       return;
     }
 
     try {
-      await app.persistChats(snapshot);
-      if (app.globalData.userInfo?.user_id !== userId) return;
-      const merged = this.mergeChats(this.data.chats, app.globalData.chats || []);
-      app.setChats(this.snapshotChats(merged));
+      await appInstance().persistChats(snapshot);
+      if (appInstance().globalData.userInfo?.user_id !== userId) return;
+      const merged = this.mergeChats(this.data.chats, appInstance().globalData.chats || []);
+      appInstance().setChats(this.snapshotChats(merged));
       const currentChat = merged.find(c => c.id === this.data.currentChatId) || null;
       this.setData({ chats: merged, currentChat, currentChatId: currentChat?.id || null, syncError: '' });
     } catch (err) {
